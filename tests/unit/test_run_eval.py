@@ -46,6 +46,17 @@ def test_stops_at_the_limits():
     r, why = go(n=100, max_usd=0.02); assert 20 <= len(r) <= 25 and "費用" in why
 
 
+def test_no_post_below_the_limit_is_skipped_by_threads(monkeypatch):
+    class Backwards:  # 後ろの投稿から先に動く、いちばん悪い順番
+        def __init__(self, workers): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return None
+        def map(self, f, xs): return [f(x) for x in reversed(list(xs))]
+    monkeypatch.setattr(run_eval, "ThreadPoolExecutor", Backwards)
+    r, why = go(n=40, max_posts=9)
+    assert [x["vars"]["id"] for x in r] == [f"T{i}-ja" for i in range(9)] and "9 件" in why
+
+
 def test_stops_early_when_nothing_works():
     r, why = go(error=lambda t: "AccessDeniedException"); assert len(r) == 5 and "AccessDenied" in why
 

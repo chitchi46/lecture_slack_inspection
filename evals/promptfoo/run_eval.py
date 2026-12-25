@@ -33,6 +33,8 @@ def run(cases: list[dict], mode: str, model: str | None, repeat: int, workers: i
         detect=harness.detect) -> tuple[list[dict], str]:
     """(結果, 止めた理由) を返す。止めなかったときの理由は空"""
     jobs = [c["vars"] for _ in range(repeat) for c in cases]
+    over = len(jobs) > max_posts
+    jobs = jobs[:max_posts]  # 並列で動かす前に切る。途中で数えると、上限の手前の投稿が抜けることがある
     results: list[dict | None] = [None] * len(jobs)
     state = {"usd": 0.0, "stop": ""}
     lock = threading.Lock()
@@ -40,9 +42,6 @@ def run(cases: list[dict], mode: str, model: str | None, repeat: int, workers: i
     def one(i: int) -> None:
         with lock:
             if state["stop"]:
-                return
-            if i >= max_posts:
-                state["stop"] = f"判定の数の上限（{max_posts} 件）"
                 return
         v = jobs[i]
         out = detect(v["text"], mode=mode, model=model)
@@ -62,7 +61,9 @@ def run(cases: list[dict], mode: str, model: str | None, repeat: int, workers: i
         with ThreadPoolExecutor(workers) as ex:
             list(ex.map(one, range(n_probe, len(jobs))))
     done = [r for r in results if r]
-    return done, state["stop"] if len(done) < len(jobs) else ""
+    if len(done) < len(jobs):
+        return done, state["stop"]
+    return done, f"判定の数の上限（{max_posts} 件）" if over else ""
 
 
 def main() -> int:
