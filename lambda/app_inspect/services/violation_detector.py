@@ -14,6 +14,8 @@ from typing import Optional
 
 import requests
 
+from .bedrock_client import BedrockJson
+
 logger = logging.getLogger(__name__)
 
 DECISIONS_API_URL = "https://api.openai.com/v1/decisions"
@@ -116,15 +118,17 @@ class ViolationDetector:
         judge_model: str,
         articles_path: Optional[str] = None,
         detection_mode: Optional[str] = None,
+        bedrock=None,
     ):
         self.client = openai_client
+        self._bedrock = bedrock
         self.judge_model = judge_model
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
         if not mode:
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna"):
+        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock_luna"):
             logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
             mode = "auto"
 
@@ -181,6 +185,9 @@ class ViolationDetector:
         elif self.detection_mode == "luna":
             result = self._judge_by_chat_pipeline(text, articles)
             method = "Luna"
+        elif self.detection_mode == "bedrock_luna":  # 改善前の基準: 経路 B の手順と指示文のまま、モデルだけ Nova にする
+            result = self._judge_by_chat_pipeline(text, articles)
+            method = "Nova-base"
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -206,6 +213,23 @@ class ViolationDetector:
             category=category,
             reason=reason,
         )
+
+    def _get_bedrock(self) -> BedrockJson:
+        if self._bedrock is None:
+            self._bedrock = BedrockJson()
+        return self._bedrock
+
+    def _complete_json(self, prompt: str, name: str, schema: dict) -> dict:
+        """prompt を渡し、schema どおりの dict を受け取る。モデルの違いはここだけに閉じ込める"""
+        if self.detection_mode == "bedrock_luna":
+            return self._get_bedrock().ask(prompt, name, {k: v for k, v in schema.items() if k != "additionalProperties"})
+        resp = self.client.chat.completions.create(
+            model=self.judge_model,
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}},
+        )
+        content = (resp.choices[0].message.content or "").strip()
+        return json.loads(content) if content else {}
 
     def _normalize_article_id(self, article_id: Optional[str]) -> Optional[str]:
         if not article_id:
@@ -285,30 +309,15 @@ class ViolationDetector:
         prompt = _render_template(prompt_template, text=text)
 
         candidate_ids = [c["id"] for c in candidates if "id" in c]
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "article_choice",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "article_id": {"type": "string", "enum": candidate_ids},
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["article_id", "reason"],
-                    "additionalProperties": False,
-                },
+        r = self._complete_json(prompt, "article_choice", {
+            "type": "object",
+            "properties": {
+                "article_id": {"type": "string", "enum": candidate_ids},
+                "reason": {"type": "string"},
             },
-        }
-
-        resp = self.client.chat.completions.create(
-            model=self.judge_model,
-            messages=[{"role": "user", "content": prompt}],
-            response_format=response_format,
-        )
-        content = (resp.choices[0].message.content or "").strip()
-        r = json.loads(content) if content else {}
+            "required": ["article_id", "reason"],
+            "additionalProperties": False,
+        })
         return {
             "article_id": r.get("article_id"),
             "reason": r.get("reason", ""),
@@ -443,35 +452,19 @@ class ViolationDetector:
         prompt = part1 + part2 + part3
 
         article_ids = [a["id"] for a in articles]
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "warn_decision_cands",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "decision": {"type": "string", "enum": ["warn", "safe"]},
-                        "candidates": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": article_ids},
-                        },
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["decision", "candidates", "reason"],
-                    "additionalProperties": False,
-                },
+        schema = {
+            "type": "object",
+            "properties": {
+                "decision": {"type": "string", "enum": ["warn", "safe"]},
+                "candidates": {"type": "array", "items": {"type": "string", "enum": article_ids}},
+                "reason": {"type": "string"},
             },
+            "required": ["decision", "candidates", "reason"],
+            "additionalProperties": False,
         }
 
         try:
-            resp = self.client.chat.completions.create(
-                model=self.judge_model,
-                messages=[{"role": "user", "content": prompt}],
-                response_format=response_format,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            r = json.loads(content) if content else {}
+            r = self._complete_json(prompt, "warn_decision_cands", schema)
 
             decision = r.get("decision")
             is_warn = (decision == "warn")

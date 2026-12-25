@@ -143,3 +143,18 @@ npx promptfoo view
 - 評価に使う API キーは開発用のものにする（本番用のキーを使わない）
 - このデータセットに合わせて判定方針を調整しすぎると、未知の投稿での精度が下がる（過学習）。データを開発用と評価用に分ける、別の投稿を足して確かめる、などをする
 - プロンプトは作業ツリーの版を読む（書き換えた改善がそのまま評価される）。commit 済みの版で評価したいときは、`promptfooconfig.yml` の `config` に `prompts_from_head: true` を書く（このリポジトリでは、作業ツリーの `judge_violation.txt` が壊れていることがある。ISS-22）
+
+## Bedrock のモデルで測る（promptfoo を使わない実行役）
+
+AWS の認証（環境変数か役割）があれば、OpenAI のキーなしで動く。`evals/promptfoo/` で実行する。
+
+```bash
+python run_eval.py datasets/eval_posts.csv --mode bedrock_luna --model us.amazon.nova-lite-v1:0 --repeat 3 -o output/lite.json
+python run_eval.py datasets/eval_posts.csv --mode luna --model us.openai.gpt-6-luna --repeat 3 -o output/luna.json
+python summarize.py output/lite.json
+```
+
+- `bedrock_luna` は、経路 B の手順と指示文のまま、モデルだけを Nova にしたもの（改善前の基準）
+- `--mode luna --model us.openai.gpt-6-luna` は、OpenAI へ送るのと同じ要求を、Bedrock に置かれた同じモデルへ送る。初めて呼ぶと、OpenAI の利用規約に同意したことになる
+- 判定の数（`--max-posts`、既定 3,000 件）と費用（`--max-usd`、既定 1 ドル）の上限で止まる
+- 結果に投稿の本文は書かない
