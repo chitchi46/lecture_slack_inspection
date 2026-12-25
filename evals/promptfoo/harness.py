@@ -16,23 +16,29 @@ provider.py（promptfoo のプロバイダー）から使う。本番のコー�
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO / "lambda") not in sys.path:
     sys.path.insert(0, str(REPO / "lambda"))
 
+import boto3  # noqa: E402
 import requests  # noqa: E402
+from botocore.config import Config  # noqa: E402
 from openai import OpenAI  # noqa: E402
 
 import app_inspect.services.violation_detector as vd  # noqa: E402
+from app_inspect.services.bedrock_client import BedrockJson  # noqa: E402
 
-MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini"}
+MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini",
+          "bedrock_luna": "us.amazon.nova-lite-v1:0"}
 ERROR_PREFIX = "LLM判定エラー"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 RETRY_WAIT_SEC = 3.0
@@ -42,6 +48,12 @@ MAX_TRANSIENT_RETRIES = 3
 PRICES = {
     ("decisions", "gpt-6-luna"): {"in": 0.10, "cached": 0.10, "out": 0.0},
     ("chat", "gpt-6-luna"): {"in": 0.10, "cached": 0.01, "out": 0.50},
+    # Amazon Bedrock に置かれた同じモデル。us. は 1 割高い（下の BedrockChat の資料。2026-12-25 確認）
+    ("chat", "us.openai.gpt-6-luna"): {"in": 0.11, "cached": 0.011, "out": 0.55},
+    ("chat", "global.openai.gpt-6-luna"): {"in": 0.10, "cached": 0.01, "out": 0.50},
+    # Amazon Nova（us-east-1。https://aws.amazon.com/bedrock/pricing/ ）
+    ("converse", "us.amazon.nova-lite-v1:0"): {"in": 0.06, "cached": 0.015, "out": 0.24},
+    ("converse", "us.amazon.nova-micro-v1:0"): {"in": 0.035, "cached": 0.00875, "out": 0.14},
     ("chat", "gpt-4o-mini"): {"in": 0.15, "cached": 0.075, "out": 0.60},
 }
 
@@ -160,17 +172,67 @@ def load_api_key() -> str:
     raise RuntimeError("OPENAI_API_KEY（または .env の LLM_API_KEY）がありません")
 
 
-_client = None
+class BedrockChat:
+    """openai.OpenAI の代わり。同じ要求を、Amazon Bedrock に置かれた同じモデルへ送る（OpenAI のキーは要らない）
+
+    OpenAI のモデルでは、InvokeModel の要求と応答が Chat Completions と同じ形になる
+    （https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html ）
+    """
+
+    api_key = ""
+
+    def __init__(self, client=None):
+        self._client = client or boto3.client(
+            "bedrock-runtime", region_name=os.environ.get("BEDROCK_REGION", "us-east-1"),
+            config=Config(read_timeout=60, retries={"total_max_attempts": 3, "mode": "standard"}))
+        self.chat = SimpleNamespace(completions=self)
+
+    def create(self, *, model: str, **body):
+        resp = self._client.invoke_model(modelId=model, body=json.dumps(body))
+        return json.loads(resp["body"].read(), object_hook=lambda d: SimpleNamespace(**d))
+
+
+class RecordingBedrock:
+    """boto3 の bedrock-runtime の代わり。本番の BedrockJson は converse だけを使う"""
+
+    def __init__(self, real):
+        self._real = real
+
+    def converse(self, **kw):
+        t0 = time.time()
+        resp = self._real.converse(**kw)
+        u = resp.get("usage") or {}
+        cached = u.get("cacheReadInputTokens", 0)
+        _calls().append({"api": "converse", "model": kw["modelId"], "cached": cached,
+                         "in": u.get("inputTokens", 0) + cached + u.get("cacheWriteInputTokens", 0),
+                         "out": u.get("outputTokens", 0), "sec": round(time.time() - t0, 3)})
+        return resp
+
+
+_nova: dict[str, BedrockJson] = {}
+
+
+def get_nova(model: str) -> BedrockJson:
+    with _client_lock:
+        if model not in _nova:
+            backend = BedrockJson(model_id=model)
+            backend.client = RecordingBedrock(backend.client)
+            _nova[model] = backend
+    return _nova[model]
+
+
+_clients: dict[bool, RecordingClient] = {}
 _client_lock = threading.Lock()
 
 
-def get_client(prompts_from_head: bool = False) -> RecordingClient:
-    global _client
+def get_client(prompts_from_head: bool = False, model: str = "") -> RecordingClient:
+    on_bedrock = "openai." in model  # us.openai.gpt-6-luna など。OpenAI のモデル名には付かない
     with _client_lock:
-        if _client is None:
+        if on_bedrock not in _clients:
             install_patches(prompts_from_head)
-            _client = RecordingClient(OpenAI(api_key=load_api_key(), max_retries=2, timeout=60))
-    return _client
+            real = BedrockChat() if on_bedrock else OpenAI(api_key=load_api_key(), max_retries=2, timeout=60)
+            _clients[on_bedrock] = RecordingClient(real)
+    return _clients[on_bedrock]
 
 
 def cost_of(calls: list[dict]) -> float:
@@ -188,12 +250,13 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
            prompts_from_head: bool = False) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
     model = model or MODELS[mode]
-    client = get_client(prompts_from_head)
+    nova = get_nova(model) if mode.startswith("bedrock") else None
+    client = None if nova else get_client(prompts_from_head, model)
     last_err = ""
     calls: list = []
     for attempt in range(retries + 1):
         _tl.calls = []
-        det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode)
+        det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode, bedrock=nova)
         t0 = time.time()
         try:
             res = det.detect(text)
