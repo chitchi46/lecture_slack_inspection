@@ -5,6 +5,7 @@
 | 項目 | 状況 |
 |---|---|
 | 改善前の基準（M-3） | 経路 B の手順と指示文のまま、Amazon Bedrock の Nova で動く `DETECTION_MODE=bedrock_luna` を足した。測定はこれから |
+| 自作の評価データ（O-1、O-3） | 改善を始める前に 512 件を固定し、[ハッシュ値を記録した](docs/evals/unseen_data.md)。本文は最後の測定の後に公開する |
 | 自動の検査（M-7） | 送るたびに、既存のテストと、鍵・評価用の投稿の混入を GitHub Actions で調べる |
 
 評価の実行手順は [evals/README.md](evals/README.md) にあります。利用しているライブラリは、フォーク元から増やしていません。ライセンスは [Apache License 2.0](LICENSE) です。
